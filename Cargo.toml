@@ -1,6 +1,6 @@
 [package]
 name = "squashoverlay"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Mount a squashfs archive with a persistent writable overlay (WinFsp on Windows, FUSE on Linux)"
 license = "GPL-3.0-or-later"
