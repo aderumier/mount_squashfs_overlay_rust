@@ -17,12 +17,18 @@ fn usage() {
         "squashoverlay v{VERSION} - mount a squashfs file as a Windows drive with persistent writable overlay
 
 Usage:
-  mount.exe [-debug] [-log <file>] -drive <X:> [-extractionpath <dir>] [-overlay <dir>] <squashfs-file>
+  mount.exe [-debug] [-log <file>] -drive <X:> [-extractionpath <dir>] [-overlay <dir>]
+            [-volprefix <prefix>] [-local] [-fileinfotimeout <ms>] <squashfs-file>
 
 Flags:
   -drive <X:>            Drive letter to mount at (required; a directory on Linux)
   -extractionpath <dir>  Accepted for compatibility with EmulatorLauncher; ignored
   -overlay <dir>         Persistent writable overlay directory (omit for read-only)
+  -volprefix <prefix>    Windows: network volume prefix (default \\mount\\<drive letter>: the drive
+                         is \\\\mount\\<letter>, one Defender exclusion \\\\mount\\ for every image)
+  -local                 Windows: a local disk instead of a network drive
+  -fileinfotimeout <ms>  Windows: file information cache time (default 4294967295: forever;
+                         0: no cache)
   -debug                 Verbose output to stderr
   -log <file>            Write verbose output to <file> (implies -debug)
 
@@ -43,6 +49,9 @@ struct Args {
     log: Option<String>,
     drive: Option<String>,
     overlay: Option<String>,
+    volprefix: Option<String>,
+    local: bool,
+    file_info_timeout: Option<u32>,
     positional: Vec<String>,
 }
 
@@ -71,6 +80,12 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "log" => a.log = Some(value(name)?),
             "drive" => a.drive = Some(value(name)?),
             "overlay" => a.overlay = Some(value(name)?),
+            "volprefix" => a.volprefix = Some(value(name)?),
+            "local" => a.local = inline.as_deref().map(|v| v == "true" || v == "1").unwrap_or(true),
+            "fileinfotimeout" => {
+                let v = value(name)?;
+                a.file_info_timeout = Some(v.parse().map_err(|_| format!("invalid value {v:?} for -fileinfotimeout"))?);
+            }
             "extractionpath" => {
                 value(name)?;
             }
@@ -93,6 +108,17 @@ fn normalize_drive(s: &str) -> String {
         s.push(':');
     }
     s
+}
+
+/// Windows: the network volume prefix (`\mount\<letter>` by default: the drive is
+/// `\\mount\<letter>`; `-volprefix`), or `None` for a local disk (`-local`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn volume_prefix(args: &Args, drive: &str) -> Option<String> {
+    match &args.volprefix {
+        Some(p) if !p.is_empty() => Some(p.clone()),
+        _ if args.local => None,
+        _ => Some(format!("\\mount\\{}", drive.trim_end_matches(':').to_lowercase())),
+    }
 }
 
 fn main() {
@@ -153,7 +179,14 @@ fn main() {
     dlog!("Mounting {} at {target} ...", squash_file.display());
 
     #[cfg(windows)]
-    let res = squashoverlay::winfsp::mount(ov, &target);
+    let res = {
+        let mut options = squashoverlay::winfsp::MountOptions::default();
+        if let Some(t) = args.file_info_timeout {
+            options.file_info_timeout = t;
+        }
+        options.volume_prefix = volume_prefix(&args, &target);
+        squashoverlay::winfsp::mount(ov, &target, &options)
+    };
     #[cfg(unix)]
     let res = squashoverlay::fuse::mount(ov, std::path::Path::new(&target));
     if let Err(e) = res {
@@ -195,5 +228,23 @@ mod tests {
         assert!(!a.debug);
         assert!(parse_args(["-bogus".to_string()].into_iter()).is_err());
         assert!(parse_args(["-drive".to_string()].into_iter()).is_err());
+    }
+
+    #[test]
+    fn network_drive_by_default() {
+        let a = parse(&["-drive", "Z:", "f.sq"]);
+        assert_eq!(volume_prefix(&a, "Z:").as_deref(), Some("\\mount\\z"));
+        assert_eq!(a.file_info_timeout, None);
+        let a = parse(&["-drive", "Z:", "-local", "f.sq"]);
+        assert_eq!(volume_prefix(&a, "Z:"), None);
+        let a = parse(&["-drive", "Z:", "-volprefix", "\\games\\z", "f.sq"]);
+        assert_eq!(volume_prefix(&a, "Z:").as_deref(), Some("\\games\\z"));
+    }
+
+    #[test]
+    fn file_info_timeout_flag() {
+        assert_eq!(parse(&["-fileinfotimeout", "0", "f.sq"]).file_info_timeout, Some(0));
+        assert_eq!(parse(&["-fileinfotimeout=4294967295", "f.sq"]).file_info_timeout, Some(u32::MAX));
+        assert!(parse_args(["-fileinfotimeout", "x", "f"].iter().map(|s| s.to_string())).is_err());
     }
 }

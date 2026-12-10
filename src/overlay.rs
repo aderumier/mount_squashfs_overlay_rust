@@ -9,11 +9,12 @@
 use crate::dlog;
 use crate::layer::{SqStat, SquashLayer};
 use crate::squashfs::{FileReader, Kind};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const WHITEOUT_PREFIX: &str = ".wh.";
@@ -142,6 +143,25 @@ pub struct Overlay {
     /// Serialises copy-ups so two handles never copy the same file twice.
     copy_lock: Mutex<()>,
     tmp_counter: AtomicU64,
+    /// Names in the upper directories, read once per directory.
+    index: UpperIndex,
+}
+
+/// The names of the upper layer's directories (entries, whiteouts, opaque
+/// markers), each directory read once on first use, `None` for one the upper
+/// layer does not have. A lookup of a lower-only path then costs no file system
+/// call: on Windows each one goes through NTFS and Defender's filter (~30 us),
+/// ~5 per lookup made Rust's tree walk slower than Go's (which skips the
+/// ancestors' whiteout and opaque checks).
+///
+/// Every change of the upper layer through the overlay clears it (they are
+/// rare: saves, copy-ups); changes made by other programs in the upper directory
+/// while mounted are not seen (unsupported, as with Linux overlayfs).
+#[derive(Default)]
+struct UpperIndex {
+    dirs: Mutex<HashMap<String, Option<Arc<HashSet<String>>>>>,
+    /// Bumped by every change: a listing read across a change is not kept.
+    generation: AtomicU64,
 }
 
 /// Splits an overlay path into normalised components.
@@ -175,7 +195,63 @@ fn exists_nofollow(p: &Path) -> bool {
 
 impl Overlay {
     pub fn new(squash: SquashLayer, upper: Option<PathBuf>, opts: Options) -> Self {
-        Overlay { squash, upper, opts, copy_lock: Mutex::new(()), tmp_counter: AtomicU64::new(0) }
+        Overlay { squash, upper, opts, copy_lock: Mutex::new(()), tmp_counter: AtomicU64::new(0), index: UpperIndex::default() }
+    }
+
+    // ── upper index ──────────────────────────────────────────────────
+
+    /// Index key of a name (case-folded on a case-insensitive upper directory).
+    fn name_key(&self, name: &str) -> String {
+        if self.opts.case_insensitive { name.to_lowercase() } else { name.to_string() }
+    }
+
+    /// The names in upper directory `dir` (components), `None` if the upper
+    /// layer has no such directory.
+    fn upper_names(&self, dir: &[&str]) -> Option<Arc<HashSet<String>>> {
+        let upper = self.upper.as_deref()?;
+        let key = self.name_key(&dir.join("/"));
+        if let Some(v) = self.index.dirs.lock().unwrap().get(&key) {
+            return v.clone();
+        }
+        let generation = self.index.generation.load(Ordering::Acquire);
+        let mut path = upper.to_path_buf();
+        path.extend(dir);
+        let names = fs::read_dir(&path)
+            .ok()
+            .map(|rd| Arc::new(rd.flatten().map(|e| self.name_key(&e.file_name().to_string_lossy())).collect::<HashSet<_>>()));
+        let mut dirs = self.index.dirs.lock().unwrap();
+        if self.index.generation.load(Ordering::Acquire) == generation {
+            dirs.insert(key, names.clone());
+        }
+        names
+    }
+
+    /// Whether upper directory `dir` holds an entry `name` (index only).
+    fn upper_has(&self, dir: &[&str], name: &str) -> bool {
+        self.upper_names(dir).is_some_and(|n| n.contains(&self.name_key(name)))
+    }
+
+    /// The upper layer changed through the overlay: listings read again.
+    fn upper_changed(&self) {
+        let mut dirs = self.index.dirs.lock().unwrap();
+        self.index.generation.fetch_add(1, Ordering::AcqRel);
+        dirs.clear();
+    }
+
+    /// Whether the lower entry spelled `comps` is visible through the upper
+    /// layer: no ancestor directory is opaque and no component is whited out.
+    /// The walk stops at the first upper directory that does not exist: the
+    /// markers of the deeper components would live inside it.
+    fn spelling_visible(&self, comps: &[&str]) -> bool {
+        for (i, name) in comps.iter().enumerate() {
+            let Some(names) = self.upper_names(&comps[..i]) else {
+                return true;
+            };
+            if names.contains(OPAQUE_WHITEOUT) || names.contains(&self.name_key(&format!("{WHITEOUT_PREFIX}{name}"))) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn read_only(&self) -> bool {
@@ -200,6 +276,12 @@ impl Overlay {
     }
 
     fn upper_meta(&self, p: &str) -> Option<fs::Metadata> {
+        // absent from the index: no file system call
+        if let Some((name, dir)) = components(p).split_last() {
+            if !self.upper_has(dir, name) {
+                return None;
+            }
+        }
         let up = self.upper_path(p)?;
         if self.opts.follow_symlinks { fs::metadata(&up).ok() } else { fs::symlink_metadata(&up).ok() }
     }
@@ -221,15 +303,15 @@ impl Overlay {
         if components(p).is_empty() || self.upper.is_none() {
             return false;
         }
-        if self.whiteout_path(p).is_some_and(|w| exists_nofollow(&w)) {
+        let marked = |p: &str| {
+            let c = components(p);
+            c.split_last().is_some_and(|(name, dir)| self.upper_has(dir, &format!("{WHITEOUT_PREFIX}{name}")))
+        };
+        if marked(p) {
             return true;
         }
         let canon = self.squash.resolve_path(p);
-        canon != p && self.whiteout_path(&canon).is_some_and(|w| exists_nofollow(&w))
-    }
-
-    fn is_opaque(&self, dir: &str) -> bool {
-        self.upper_path(dir).is_some_and(|d| exists_nofollow(&d.join(OPAQUE_WHITEOUT)))
+        canon != p && marked(&canon)
     }
 
     /// Reports whether the lower-layer entry at `p` is visible, i.e. neither
@@ -239,24 +321,18 @@ impl Overlay {
             return true;
         }
         let exact = components(p);
+        if !self.spelling_visible(&exact) {
+            return false;
+        }
+        // The canonical (archive-cased) spelling names other upper paths only
+        // on a case-sensitive upper directory: on Windows (NTFS) they are the
+        // same files, already checked.
+        if cfg!(windows) {
+            return true;
+        }
         let canon_s = self.squash.resolve_path(p);
         let canon = components(&canon_s);
-        let same = canon == exact;
-        for k in 0..exact.len() {
-            let dir_e = format!("/{}", exact[..k].join("/"));
-            if self.is_opaque(&dir_e) || self.whiteout_path(&join(&dir_e, exact[k])).is_some_and(|w| exists_nofollow(&w)) {
-                return false;
-            }
-            if !same && canon.len() == exact.len() {
-                let dir_c = format!("/{}", canon[..k].join("/"));
-                if self.is_opaque(&dir_c)
-                    || self.whiteout_path(&join(&dir_c, canon[k])).is_some_and(|w| exists_nofollow(&w))
-                {
-                    return false;
-                }
-            }
-        }
-        true
+        canon == exact || canon.len() != exact.len() || self.spelling_visible(&canon)
     }
 
     fn lower_stat(&self, p: &str) -> Option<SqStat> {
@@ -269,7 +345,9 @@ impl Overlay {
         if let Some(d) = wp.parent() {
             fs::create_dir_all(d)?;
         }
-        File::create(&wp).map(|_| ())
+        let r = File::create(&wp).map(|_| ());
+        self.upper_changed();
+        r
     }
 
     /// Removes the whiteout for `p` (exact and canonical case).
@@ -283,11 +361,14 @@ impl Overlay {
                 let _ = fs::remove_file(w);
             }
         }
+        self.upper_changed();
     }
 
     fn make_opaque(&self, dir: &str) -> io::Result<()> {
         let d = self.upper_path(dir).ok_or_else(erofs)?;
-        File::create(d.join(OPAQUE_WHITEOUT)).map(|_| ())
+        let r = File::create(d.join(OPAQUE_WHITEOUT)).map(|_| ());
+        self.upper_changed();
+        r
     }
 
     // ── metadata ─────────────────────────────────────────────────────
@@ -327,7 +408,8 @@ impl Overlay {
         let mut opaque = false;
         let mut out: Vec<(String, Attr)> = Vec::new();
 
-        if let Some(up) = self.upper_path(p) {
+        let in_upper = self.upper_names(&components(&norm)).is_some();
+        if let Some(up) = self.upper_path(p).filter(|_| in_upper) {
             if let Ok(rd) = fs::read_dir(&up) {
                 for de in rd.flatten() {
                     let name = de.file_name().to_string_lossy().into_owned();
@@ -381,7 +463,9 @@ impl Overlay {
         self.need_upper()?;
         let (parent, _) = parent_and_name(p);
         let up = self.upper_path(&parent).ok_or_else(erofs)?;
-        fs::create_dir_all(&up)?;
+        let r = fs::create_dir_all(&up);
+        self.upper_changed();
+        r?;
         Ok(self.upper_path(p).unwrap())
     }
 
@@ -409,6 +493,7 @@ impl Overlay {
         if res.is_err() {
             let _ = fs::remove_file(&tmp);
         }
+        self.upper_changed();
         dlog!("copy_up {src:?} -> {dst:?}: {res:?}");
         res
     }
@@ -431,7 +516,9 @@ impl Overlay {
     /// upper layer (used before renaming a directory that has lower content).
     fn copy_up_tree(&self, p: &str) -> io::Result<()> {
         let up = self.upper_path(p).ok_or_else(erofs)?;
-        fs::create_dir_all(&up)?;
+        let r = fs::create_dir_all(&up);
+        self.upper_changed();
+        r?;
         for (name, attr) in self.read_dir(p)? {
             let child = join(&normalize(p), &name);
             if attr.in_upper && attr.kind != FileType::Dir {
@@ -446,7 +533,9 @@ impl Overlay {
                     #[cfg(unix)]
                     {
                         let t = self.squash.read_link(&child)?;
-                        std::os::unix::fs::symlink(t, up.join(&name))?;
+                        let r = std::os::unix::fs::symlink(t, up.join(&name));
+                        self.upper_changed();
+                        r?;
                     }
                 }
                 FileType::Other => {}
@@ -475,8 +564,9 @@ impl Overlay {
                 // Truncating a lower file: no need to copy its data up.
                 let up = self.ensure_upper_parent(p)?;
                 let _g = self.copy_lock.lock().unwrap();
-                let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&up)?;
-                Ok(OpenFile::upper(p, f))
+                let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&up);
+                self.upper_changed();
+                Ok(OpenFile::upper(p, f?))
             }
             Ok(_) => {
                 let reader = self.squash.open_file(p)?;
@@ -499,7 +589,9 @@ impl Overlay {
             o.mode(perm);
         }
         let _ = perm;
-        o.open(up)
+        let r = o.open(up);
+        self.upper_changed();
+        r
     }
 
     pub fn mkdir(&self, p: &str, perm: u32) -> io::Result<()> {
@@ -508,7 +600,9 @@ impl Overlay {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let up = self.upper_path(p).unwrap();
-        fs::create_dir_all(&up)?;
+        let r = fs::create_dir_all(&up);
+        self.upper_changed();
+        r?;
         set_perm(&up, perm | 0o700);
         // Re-creating a deleted lower directory must not resurrect its old
         // content: mark the new directory opaque.
@@ -527,7 +621,9 @@ impl Overlay {
         }
         let up = self.ensure_upper_parent(p)?;
         self.remove_whiteout(p);
-        std::os::unix::fs::symlink(target, up)
+        let r = std::os::unix::fs::symlink(target, up);
+        self.upper_changed();
+        r
     }
 
     // ── deletion ─────────────────────────────────────────────────────
@@ -563,12 +659,14 @@ impl Overlay {
     fn remove_entry(&self, p: &str, dir: bool) -> io::Result<()> {
         if let Some(up) = self.upper_path(p) {
             if let Ok(m) = fs::symlink_metadata(&up) {
-                if m.is_dir() && dir {
+                let r = if m.is_dir() && dir {
                     // Only whiteouts / opaque markers can remain inside.
-                    fs::remove_dir_all(&up)?;
+                    fs::remove_dir_all(&up)
                 } else {
-                    fs::remove_file(&up)?;
-                }
+                    fs::remove_file(&up)
+                };
+                self.upper_changed();
+                r?;
             }
         }
         if self.squash.lstat(p).is_ok() && self.lower_visible(p) {
@@ -631,7 +729,9 @@ impl Overlay {
         let src_up = self.upper_path(&src).unwrap();
         let dst_up = self.ensure_upper_parent(&dst)?;
         self.remove_whiteout(&dst);
-        fs::rename(&src_up, &dst_up)?;
+        let r = fs::rename(&src_up, &dst_up);
+        self.upper_changed();
+        r?;
         if src_lower {
             self.create_whiteout(&self.squash.resolve_path(&src))?;
         }
@@ -652,7 +752,9 @@ impl Overlay {
         }
         let up = if !a.in_upper && size == 0 {
             let up = self.ensure_upper_parent(p)?;
-            File::create(&up)?;
+            let r = File::create(&up);
+            self.upper_changed();
+            r?;
             up
         } else {
             self.copy_up(p)?
@@ -690,6 +792,15 @@ impl Overlay {
 }
 
 fn open_upper(up: &Path, mode: OpenMode) -> io::Result<File> {
+    // Windows: opened read-write when it can be, even for reading. With Windows'
+    // cache on (winfsp::MountOptions::file_info_timeout), WinFsp writes a file's
+    // cached pages through any of its opens, a read-only one included: the data
+    // written by another open was lost when that write failed.
+    if cfg!(windows) && !(mode.write || mode.truncate || mode.append) {
+        if let Ok(f) = OpenOptions::new().read(true).write(true).open(up) {
+            return Ok(f);
+        }
+    }
     let mut o = OpenOptions::new();
     o.read(true);
     if mode.write || mode.truncate || mode.append {
@@ -783,7 +894,9 @@ impl OpenFile {
             let _g = ov.copy_lock.lock().unwrap();
             if !exists_nofollow(&up) {
                 ov.ensure_upper_parent(&path)?;
-                File::create(&up)?;
+                let r = File::create(&up);
+                ov.upper_changed();
+                r?;
             }
         } else {
             let _g = ov.copy_lock.lock().unwrap();

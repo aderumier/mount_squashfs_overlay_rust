@@ -763,10 +763,32 @@ unsafe extern "system" fn ctrl_handler(_ty: u32) -> i32 {
     1
 }
 
+/// How the volume is presented to Windows.
+pub struct MountOptions {
+    /// `\\server\share` prefix (e.g. `\\mount\z`): a network drive, its files
+    /// `\\mount\z\...` whatever the letter (one Windows Defender exclusion
+    /// `\\mount\` covers every image: a local disk's letter exists only in the
+    /// user's session, Defender's service never matches it). `None`: a local disk.
+    pub volume_prefix: Option<String>,
+    /// How long Windows caches file information, in ms (`u32::MAX`: forever).
+    /// With 0 or a finite time the cache manager sent every read to the file
+    /// system: about 50 us per read instead of a few, and a game reading its
+    /// archives in 3000-byte pieces (Gouketsuji Ichizoku, Type X2) loaded for
+    /// minutes. Forever is right here: the image never changes and every write of
+    /// the overlay goes through the mount.
+    pub file_info_timeout: u32,
+}
+
+impl Default for MountOptions {
+    fn default() -> Self {
+        MountOptions { volume_prefix: None, file_info_timeout: u32::MAX }
+    }
+}
+
 /// Mounts `ov` at drive letter `drive` (e.g. "Z:") and blocks until the
 /// process is interrupted (Ctrl+C / Ctrl+Break / console close). Killing
 /// the process also unmounts: WinFsp tears the volume down.
-pub fn mount(ov: Arc<Overlay>, drive: &str) -> io::Result<()> {
+pub fn mount(ov: Arc<Overlay>, drive: &str, options: &MountOptions) -> io::Result<()> {
     load()?;
     let api = api();
     let read_only = ov.read_only();
@@ -787,6 +809,16 @@ pub fn mount(ov: Arc<Overlay>, drive: &str) -> io::Result<()> {
         | if read_only { ATTR_READ_ONLY_VOLUME } else { 0 };
     for (d, s) in params.FileSystemName.iter_mut().zip("WinFSP".encode_utf16()) {
         *d = s;
+    }
+    params.FileInfoTimeout = options.file_info_timeout;
+    if let Some(prefix) = &options.volume_prefix {
+        // WinFsp wants it with a single leading backslash: \server\share
+        let prefix = format!("\\{}", prefix.trim_start_matches('\\'));
+        let units: Vec<u16> = prefix.encode_utf16().collect();
+        if units.len() >= FSP_FSCTL_VOLUME_PREFIX_SIZE {
+            return Err(io::Error::other(format!("volume prefix too long: {prefix}")));
+        }
+        params.Prefix[..units.len()].copy_from_slice(&units);
     }
 
     let iface = Box::new(FSP_FILE_SYSTEM_INTERFACE {
@@ -812,7 +844,8 @@ pub fn mount(ov: Arc<Overlay>, drive: &str) -> io::Result<()> {
         _rest: [0; 64 - 19],
     });
 
-    let device = wide("WinFsp.Disk");
+    // a network volume (with a prefix) is made on WinFsp's network device
+    let device = wide(if options.volume_prefix.is_some() { "WinFsp.Net" } else { "WinFsp.Disk" });
     let mut fs: FS = null_mut();
     let st = unsafe { (api.FspFileSystemCreate)(device.as_ptr(), &params, &*iface, &mut fs) };
     if st != STATUS_SUCCESS {
@@ -830,7 +863,10 @@ pub fn mount(ov: Arc<Overlay>, drive: &str) -> io::Result<()> {
         unsafe { (api.FspFileSystemDelete)(fs) };
         return Err(io::Error::other(format!("cannot start dispatcher: NTSTATUS {st:#010x}")));
     }
-    dlog!("Mounted successfully at {drive}. Waiting for interrupt...");
+    match &options.volume_prefix {
+        Some(p) => dlog!("Mounted successfully at {drive} (network drive \\{}). Waiting for interrupt...", p.trim_start_matches('\\')),
+        None => dlog!("Mounted successfully at {drive}. Waiting for interrupt..."),
+    }
 
     let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
     let _ = STOP_EVENT.set(ev as usize);

@@ -299,6 +299,60 @@ fn two_handles_share_one_copy() {
     assert_eq!(&got[..4], b"AABB");
 }
 
+/// The upper index (names of the upper directories, read once): lookups made
+/// before a change through the overlay must not hide it.
+#[test]
+fn upper_index_follows_overlay_changes() {
+    let f = win("index");
+    assert!(f.ov.exists("/multi_text"));
+    assert!(!f.ov.exists("/newdir/new.txt"));
+    f.ov.mkdir("/newdir", 0o755).unwrap();
+    drop(f.ov.open("/newdir/new.txt", OpenMode { write: true, create: true, ..Default::default() }, 0o644).unwrap());
+    assert!(f.ov.stat("/newdir/new.txt").unwrap().in_upper);
+    f.ov.remove_file("/multi_text").unwrap();
+    assert!(!f.ov.exists("/multi_text"));
+    assert!(!names(&f.ov, "/").contains(&"multi_text".to_string()));
+    drop(f.ov.open("/multi_text", OpenMode { write: true, create: true, ..Default::default() }, 0o644).unwrap());
+    assert_eq!(f.ov.stat("/multi_text").unwrap().size, 0);
+    f.ov.rename("/newdir/new.txt", "/moved.txt", false).unwrap();
+    assert!(f.ov.exists("/moved.txt") && !f.ov.exists("/newdir/new.txt"));
+    let h = f.ov.open("/frag_small_2", rw(), 0).unwrap();
+    assert!(!f.ov.stat("/frag_small_2").unwrap().in_upper);
+    h.write_at(&f.ov, b"x", 0).unwrap();
+    assert!(f.ov.stat("/frag_small_2").unwrap().in_upper);
+}
+
+/// With Windows' cache on, WinFsp writes a file's cached pages through any of its
+/// opens: a read-only open of an image file, written after another open copied
+/// it up, must write into that copy (not copy the image's file over it).
+#[test]
+fn read_only_lower_handle_writes_into_existing_copy() {
+    let f = win("ro-lower-write");
+    let ro = f.ov.open("/frag_small_2", OpenMode::default(), 0).unwrap();
+    assert!(ro.is_lower());
+    let w = f.ov.open("/frag_small_2", rw(), 0).unwrap();
+    w.write_at(&f.ov, b"AAAA", 0).unwrap();
+    ro.write_at(&f.ov, b"BB", 2).unwrap();
+    let got = read_all(&f.ov, "/frag_small_2");
+    assert_eq!(&got[..4], b"AABB");
+}
+
+/// FIX (Windows cache): a read-only open of a file of the upper layer was a
+/// read-only handle; WinFsp's cache writing another open's data through it
+/// failed and the data was lost (a zero-filled DLL in the save folder).
+#[cfg(windows)]
+#[test]
+fn read_only_upper_handle_can_be_written_through() {
+    let f = win("ro-upper-write");
+    fs::write(f.upper.join("saved.bin"), vec![0u8; 8192]).unwrap();
+    let ro = f.ov.open("/saved.bin", OpenMode::default(), 0).unwrap();
+    assert!(!ro.is_lower());
+    ro.write_at(&f.ov, b"DATA", 4096).unwrap();
+    drop(ro);
+    let got = fs::read(f.upper.join("saved.bin")).unwrap();
+    assert_eq!(&got[4096..4100], b"DATA");
+}
+
 /// FIX: Go's CoW temp file was "<name>.tmp", clobbering a real file of that name.
 #[test]
 fn cow_never_clobbers_or_leaks_temp_files() {
