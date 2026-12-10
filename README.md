@@ -8,13 +8,52 @@ persistent writable overlay directory on top using Docker/OCI whiteouts
 (`.wh.<name>` / `.wh..wh..opq`).
 
 ```
-mount.exe [-debug] [-log <file>] -drive <X:> [-extractionpath <dir>] [-overlay <dir>] <squashfs-file>
+mount.exe [-debug] [-log <file>] -drive <X:> [-local] [-volprefix <prefix>] [-fileinfotimeout <ms>] [-extractionpath <dir>] [-overlay <dir>] <squashfs-file>
 ```
 
 Same flags and behaviour as the Go version. A RetroBat `.deletions` file is
 still migrated to whiteouts on first mount. Overlay directories are
 interchangeable with the Go version in both directions; the differential
 tests check this.
+
+## Windows Defender
+
+Defender's real-time protection scans the files programs open on the mounted
+image: a cost on every first read (a game loading thousands of files from the
+image). To stop it, add an exclusion once, in a PowerShell run as administrator:
+
+- **Local disk** (`-local`): Defender names the files of a WinFsp local disk
+  `\Device\Volume{<GUID>}\<path>`, never by the drive letter or a folder the
+  volume is mounted on, and WinFsp makes a new GUID at every mount: an exclusion
+  of `Z:\` or of a folder does not match. Exclude every volume Defender knows by
+  no drive letter:
+
+  ```
+  Add-MpPreference -ExclusionPath '\Device\Volume{*}\*'
+  ```
+
+  Files of the disks that have a drive letter (`C:`...) are still scanned with it.
+  Other volumes mounted with no letter (other WinFsp file systems, a disk
+  mounted on a folder) are excluded too.
+- **Network drive** (the default, `\\mount\<letter>`): exclude the prefix:
+
+  ```
+  Add-MpPreference -ExclusionPath '\\mount\'
+  ```
+
+Checked with the EICAR test file inside an image: read through a local disk
+it is blocked, and with the volume exclusion it is not. Through a network drive
+it was not blocked even without an exclusion. `Get-MpPreference` (as
+administrator) lists the exclusions (`ExclusionPath`), and
+`Remove-MpPreference -ExclusionPath '<path>'` removes one. `MpCmdRun
+-CheckExclusion` cannot check the volume exclusion (it fails with exit code 2).
+
+On a network drive, the first read of a file through an overlapped handle
+completes after `ReadFile` returns (`ERROR_IO_PENDING`), where a local disk has
+completed it already. A program that checks the result at once without waiting
+(`GetOverlappedResult` with no wait) takes it as an error or an empty file:
+Unreal Engine 4.12 games failed with "Invalid Json Token". Use `-local` for
+those.
 
 ## Architecture
 
