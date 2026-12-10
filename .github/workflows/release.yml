@@ -1,0 +1,68 @@
+# Builds the Windows x64 mount.exe (x86_64-pc-windows-gnu, from Linux with mingw-w64, as the
+# Makefile's `make windows`) into squashoverlay-<version>-win64.zip (mount.exe, README.md,
+# LICENSE) and its .sha256, after the overlay tests (Linux).
+# - a pushed tag: published as the GitHub release of that tag (<version> = the tag)
+# - run by hand (Actions tab, "Run workflow"): the zip as the run's artifact only, no release
+#   (<version> = the branch and the commit's short hash)
+name: release
+
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --release --lib --bins --test overlay_semantics
+
+      - name: Build
+        run: |
+          cargo build --release --target x86_64-pc-windows-gnu
+          cp target/x86_64-pc-windows-gnu/release/mount.exe mount.exe
+
+      - name: Package
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="${GITHUB_REF_NAME//\//-}-$(git rev-parse --short HEAD)"
+          fi
+          name="squashoverlay-$version-win64"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+          zip -9 "$name.zip" mount.exe README.md LICENSE
+          sha256sum "$name.zip" > "$name.zip.sha256"
+
+      - name: Artifact
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            ${{ env.NAME }}.zip
+            ${{ env.NAME }}.zip.sha256
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$NAME.zip" "$NAME.zip.sha256" \
+            --title "$GITHUB_REF_NAME" --generate-notes
