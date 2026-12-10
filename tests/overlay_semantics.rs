@@ -647,3 +647,19 @@ fn concurrent_cow_writers() {
     }
     assert_eq!(&got[128..], &want[128..]);
 }
+
+// An open of the image's file, opened before another open copied the file up and
+// rewrote it, reads the copy (WinFsp reads a file's pages through any of its opens).
+#[test]
+fn lower_open_reads_copy_made_by_another_open() {
+    let f = win("follow-copy-up");
+    let old = f.ov.open("/multi_text", OpenMode::default(), 0).unwrap();
+    assert!(old.is_lower());
+    let w = f.ov.open("/multi_text", rw(), 0).unwrap();
+    w.set_len(&f.ov, 0).unwrap();
+    w.write_at(&f.ov, b"NEW DATA", 0).unwrap();
+    old.follow_copy_up(&f.ov);
+    let mut buf = [0u8; 16];
+    let n = old.read_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf[..n], b"NEW DATA");
+}

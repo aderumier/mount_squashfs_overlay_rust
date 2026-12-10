@@ -541,7 +541,7 @@ unsafe extern "C" fn close(_fs: FS, c: Ctx) {
 
 unsafe extern "C" fn read(fs: FS, c: Ctx, buf: *mut c_void, off: u64, len: u32, done: *mut u32) -> NTSTATUS {
     let (h, c) = unsafe { (host(fs), ctx(c)) };
-    let _ = h;
+    c.file.follow_copy_up(&h.ov);
     let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, len as usize) };
     match c.file.read_at(out, off) {
         Ok(0) if len > 0 => STATUS_END_OF_FILE,

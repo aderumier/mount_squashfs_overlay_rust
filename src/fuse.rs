@@ -361,6 +361,7 @@ impl Filesystem for OverlayFuse {
             static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let h = tri!(reply, self.handle(fh));
+        h.follow_copy_up(&self.ov);
         BUF.with_borrow_mut(|buf| {
             if buf.len() < size as usize {
                 buf.resize(size as usize, 0);

@@ -569,8 +569,11 @@ impl Overlay {
                 Ok(OpenFile::upper(p, f?))
             }
             Ok(_) => {
+                let generation = self.index.generation.load(Ordering::Acquire);
                 let reader = self.squash.open_file(p)?;
-                Ok(OpenFile::lower(p, reader))
+                let f = OpenFile::lower(p, reader);
+                f.seen_generation.store(generation, Ordering::Relaxed);
+                Ok(f)
             }
             Err(_) if mode.create => self.create(p, perm).map(|f| OpenFile::upper(p, f)),
             Err(e) => Err(e),
@@ -841,6 +844,9 @@ pub struct OpenFile {
     /// Path of the lower file this handle reads from (for copy-up).
     lower_src: String,
     backing: RwLock<Backing>,
+    /// Lower handles: the upper index generation when the handle last looked for an
+    /// upper copy of its file (`follow_copy_up`).
+    seen_generation: AtomicU64,
     /// Cached merged directory listing (directories only).
     pub dir_cache: Mutex<Option<Vec<(String, Attr)>>>,
 }
@@ -851,6 +857,7 @@ impl OpenFile {
             path: Mutex::new(normalize(p)),
             lower_src: normalize(p),
             backing: RwLock::new(b),
+            seen_generation: AtomicU64::new(0),
             dir_cache: Mutex::new(None),
         }
     }
@@ -879,6 +886,30 @@ impl OpenFile {
             Backing::Dir => Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory")),
             Backing::Lower(r) => r.read_at(buf, off),
             Backing::Upper(f) => read_full_at(f, buf, off),
+        }
+    }
+
+    /// A lower-backed handle switched to the upper layer's copy of its file when
+    /// another open copied it up since: its reads returned the image's data (with
+    /// Windows' cache on, WinFsp reads and writes a file's pages through any of its
+    /// opens, the oldest one included).
+    pub fn follow_copy_up(&self, ov: &Overlay) {
+        let generation = ov.index.generation.load(Ordering::Acquire);
+        if self.seen_generation.swap(generation, Ordering::AcqRel) == generation || !self.is_lower() {
+            return;
+        }
+        let path = self.path();
+        if !ov.upper_meta(&path).is_some_and(|m| m.is_file()) {
+            return;
+        }
+        let Some(up) = ov.upper_path(&path) else { return };
+        let mut b = self.backing.write().unwrap();
+        if !matches!(*b, Backing::Lower(_)) {
+            return;
+        }
+        if let Ok(f) = open_upper(&up, OpenMode::default()) {
+            dlog!("{path:?}: reads from the upper copy (copied up by another open)");
+            *b = Backing::Upper(f);
         }
     }
 
