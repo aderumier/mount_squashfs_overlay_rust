@@ -46,7 +46,7 @@ const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = 0xC000_00E9u32 as i32;
 // ── Win32 file constants ────────────────────────────────────────────
 const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_DIRECTORY_FILE: u32 = 0x01;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_WRITE_DATA: u32 = 0x02;
@@ -316,14 +316,21 @@ fn index_number(path: &str) -> u64 {
     path.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
-fn file_info(a: &Attr, path: &str, read_only: bool) -> FSP_FSCTL_FILE_INFO {
-    let attrs = if a.kind == FileType::Dir {
+/// A file's attributes: its files archive ones, as NTFS and Wine report the files copied onto a
+/// disk (Yatagarasu lists its `language\*.set` and keeps only the archive ones: none found, it
+/// crashed in its select screen); read-only too on a read-only mount.
+fn attributes(kind: FileType, read_only: bool) -> u32 {
+    if kind == FileType::Dir {
         FILE_ATTRIBUTE_DIRECTORY
     } else if read_only {
-        FILE_ATTRIBUTE_READONLY
+        FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY
     } else {
-        FILE_ATTRIBUTE_NORMAL
-    };
+        FILE_ATTRIBUTE_ARCHIVE
+    }
+}
+
+fn file_info(a: &Attr, path: &str, read_only: bool) -> FSP_FSCTL_FILE_INFO {
+    let attrs = attributes(a.kind, read_only);
     FSP_FSCTL_FILE_INFO {
         FileAttributes: attrs,
         ReparseTag: 0,
@@ -895,5 +902,12 @@ mod tests {
         assert_eq!(filetime(t), 132_444_736_000_000_000); // (1.6e9 + 11644473600) * 1e7
         assert_eq!(from_filetime(filetime(t)), Some(t));
         assert_eq!(from_filetime(0), None);
+    }
+
+    #[test]
+    fn files_are_archive() {
+        assert_eq!(attributes(FileType::File, false), FILE_ATTRIBUTE_ARCHIVE);
+        assert_eq!(attributes(FileType::File, true), FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY);
+        assert_eq!(attributes(FileType::Dir, false), FILE_ATTRIBUTE_DIRECTORY);
     }
 }
