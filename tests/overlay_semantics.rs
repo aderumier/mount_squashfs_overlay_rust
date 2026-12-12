@@ -112,6 +112,28 @@ fn case_insensitive_lookup() {
 }
 
 #[test]
+fn dir_entry_matches_the_listing() {
+    let f = win("direntry");
+    fs::write(f.upper.join("zz_upper_only"), b"u").unwrap();
+    f.ov.remove_file("/multi_text").unwrap();
+    // every listed entry found alone, with its listed spelling and kind
+    for dir in ["/", "/SubDir", "/bigdir"] {
+        for (name, a) in f.ov.read_dir(dir).unwrap() {
+            let (spelled, b) = f.ov.dir_entry(dir, &name).unwrap_or_else(|| panic!("{dir} {name}"));
+            assert_eq!((spelled.as_str(), a.kind, a.size), (name.as_str(), b.kind, b.size));
+        }
+    }
+    // another case: the image's spelling
+    assert_eq!(f.ov.dir_entry("/subdir/deeper", "README.MD").unwrap().0, "readme.md");
+    assert_eq!(f.ov.dir_entry("/", "config.ini").unwrap().0, "Config.ini");
+    // absent, whited out, markers, dot entries: none
+    assert!(f.ov.dir_entry("/", "missing").is_none());
+    assert!(f.ov.dir_entry("/", "multi_text").is_none());
+    assert!(f.ov.dir_entry("/", ".wh.multi_text").is_none());
+    assert!(f.ov.dir_entry("/SubDir", ".").is_none());
+}
+
+#[test]
 fn resolve_path_returns_canonical_case() {
     let l = SquashLayer::open(default_image()).unwrap();
     assert_eq!(l.resolve_path("/subdir/deeper/README.md"), "/SubDir/Deeper/readme.md");

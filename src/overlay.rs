@@ -445,6 +445,31 @@ impl Overlay {
         Ok(out)
     }
 
+    /// The entry `name` of directory `dir` as [`Self::read_dir`] lists it (the same
+    /// whiteouts, opaque directories and hidden paths; a lower entry with its spelling in
+    /// the image), without the whole listing: a lookup of one name in a directory of
+    /// thousands (a game's FindFirstFile on each file it opens) read it all each time.
+    pub fn dir_entry(&self, dir: &str, name: &str) -> Option<(String, Attr)> {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+            return None;
+        }
+        if name == OPAQUE_WHITEOUT || name.starts_with(WHITEOUT_PREFIX) {
+            return None;
+        }
+        let child = join(&normalize(dir), name);
+        if self.opts.hidden.iter().any(|h| h.eq_ignore_ascii_case(&child)) {
+            return None;
+        }
+        if let Some(m) = self.upper_meta(&child) {
+            return Some((name.to_string(), Attr::from_meta(&m)));
+        }
+        // a dangling link: listed as itself
+        let st = self.lower_stat(&child).or_else(|| self.squash.lstat(&child).ok().filter(|_| self.lower_visible(&child)))?;
+        let canon = self.squash.resolve_path(&child);
+        let spelled = components(&canon).last().map_or_else(|| name.to_string(), |n| n.to_string());
+        Some((spelled, Attr::from_sq(&st)))
+    }
+
     pub fn read_link(&self, p: &str) -> io::Result<String> {
         if let Some(up) = self.upper_path(p) {
             if exists_nofollow(&up) {

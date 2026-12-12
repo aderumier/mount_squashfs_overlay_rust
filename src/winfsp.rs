@@ -60,6 +60,7 @@ const ATTR_CASE_PRESERVED_NAMES: u32 = 1 << 1;
 const ATTR_UNICODE_ON_DISK: u32 = 1 << 2;
 const ATTR_PERSISTENT_ACLS: u32 = 1 << 3;
 const ATTR_READ_ONLY_VOLUME: u32 = 1 << 9;
+const ATTR_PASS_QUERY_DIRECTORY_PATTERN: u32 = 1 << 11;
 const ATTR_FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
 const ATTR_UM_FILE_CONTEXT_IS_USER_CONTEXT2: u32 = 1 << 16;
 
@@ -685,10 +686,16 @@ unsafe extern "C" fn set_security(_fs: FS, _c: Ctx, _info: u32, _sd: PSECURITY_D
     STATUS_SUCCESS // ACLs are not persisted; accept silently
 }
 
+/// A directory query's pattern naming one entry: no wildcard (`* ?` and the DOS `< > "`),
+/// not a dot entry.
+fn exact_name(pattern: &str) -> bool {
+    !pattern.is_empty() && !pattern.contains(['*', '?', '<', '>', '"']) && pattern != "." && pattern != ".."
+}
+
 unsafe extern "C" fn read_directory(
     fs: FS,
     c: Ctx,
-    _pattern: PWSTR,
+    pattern: PWSTR,
     marker: PWSTR,
     buf: *mut c_void,
     len: u32,
@@ -715,7 +722,16 @@ unsafe extern "C" fn read_directory(
             }
         };
         let ro = h.ov.read_only();
-        match h.ov.read_dir(&path) {
+        // a pattern without wildcards (FindFirstFile of one name): that entry only, WinFsp
+        // filters what is filled with the pattern anyway (a whole listing of thousands of
+        // names for each lookup: 23 ms each, KanColle Arcade's 14000 sprites)
+        let exact = (!pattern.is_null()).then(|| unsafe { from_wide(pattern) }).filter(|p| exact_name(p));
+        if let Some(name) = exact {
+            if let Some((name, a)) = h.ov.dir_entry(&path, &name) {
+                let child = format!("{}/{name}", path.trim_end_matches('/'));
+                fill(&name, file_info(&a, &child, ro), &mut db, &mut result);
+            }
+        } else { match h.ov.read_dir(&path) {
             Ok(entries) => {
                 let is_root = crate::overlay::components(&path).is_empty();
                 let mut ok = true;
@@ -732,7 +748,7 @@ unsafe extern "C" fn read_directory(
                 }
             }
             Err(e) => result = status(&e),
-        }
+        } }
         unsafe { (api.FspFileSystemReleaseDirectoryBuffer)(&mut *db) };
     }
     if result != STATUS_SUCCESS {
@@ -813,6 +829,7 @@ pub fn mount(ov: Arc<Overlay>, drive: &str, options: &MountOptions) -> io::Resul
         | ATTR_PERSISTENT_ACLS
         | ATTR_FLUSH_AND_PURGE_ON_CLEANUP
         | ATTR_UM_FILE_CONTEXT_IS_USER_CONTEXT2
+        | ATTR_PASS_QUERY_DIRECTORY_PATTERN
         | if read_only { ATTR_READ_ONLY_VOLUME } else { 0 };
     for (d, s) in params.FileSystemName.iter_mut().zip("WinFSP".encode_utf16()) {
         *d = s;
@@ -909,5 +926,20 @@ mod tests {
         assert_eq!(attributes(FileType::File, false), FILE_ATTRIBUTE_ARCHIVE);
         assert_eq!(attributes(FileType::File, true), FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY);
         assert_eq!(attributes(FileType::Dir, false), FILE_ATTRIBUTE_DIRECTORY);
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::exact_name;
+
+    #[test]
+    fn exact_names_only() {
+        assert!(exact_name("spr_gam_eq0117_table.bin"));
+        assert!(exact_name("README.MD"));
+        assert!(exact_name("a b.txt"));
+        for p in ["", "*", "*.bin", "spr_?.bin", "<.bin", "a>b", "\"x", ".", ".."] {
+            assert!(!exact_name(p), "{p}");
+        }
     }
 }
