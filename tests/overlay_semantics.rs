@@ -125,6 +125,11 @@ fn dir_entry_matches_the_listing() {
     }
     // another case: the image's spelling
     assert_eq!(f.ov.dir_entry("/subdir/deeper", "README.MD").unwrap().0, "readme.md");
+    // an upper entry asked in upper case (WinFsp's patterns): its own spelling (a
+    // case-insensitive upper layer: Windows)
+    #[cfg(windows)]
+    assert_eq!(f.ov.dir_entry("/", "ZZ_UPPER_ONLY").unwrap().0, "zz_upper_only");
+    assert_eq!(f.ov.dir_entry("/", "zz_upper_only").unwrap().0, "zz_upper_only");
     assert_eq!(f.ov.dir_entry("/", "config.ini").unwrap().0, "Config.ini");
     // absent, whited out, markers, dot entries: none
     assert!(f.ov.dir_entry("/", "missing").is_none());

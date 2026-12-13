@@ -449,6 +449,13 @@ impl Overlay {
     /// whiteouts, opaque directories and hidden paths; a lower entry with its spelling in
     /// the image), without the whole listing: a lookup of one name in a directory of
     /// thousands (a game's FindFirstFile on each file it opens) read it all each time.
+    /// The name the upper layer's entry for `p` is spelled with (its directory's listing).
+    fn upper_spelling(&self, p: &str) -> Option<String> {
+        let up = self.upper_path(p)?;
+        let want = up.file_name()?.to_string_lossy().into_owned();
+        fs::read_dir(up.parent()?).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| n.eq_ignore_ascii_case(&want))
+    }
+
     pub fn dir_entry(&self, dir: &str, name: &str) -> Option<(String, Attr)> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
             return None;
@@ -461,7 +468,11 @@ impl Overlay {
             return None;
         }
         if let Some(m) = self.upper_meta(&child) {
-            return Some((name.to_string(), Attr::from_meta(&m)));
+            // its own spelling, not the query's: WinFsp upper-cases the patterns of a
+            // case-insensitive drive (Dance Dance Revolution 2013's AVS, case-sensitive with
+            // posix=1, read nothing of its /dev/nvram after GetLongPathName spelled it DEV\NVRAM)
+            let spelled = self.upper_spelling(&child).unwrap_or_else(|| name.to_string());
+            return Some((spelled, Attr::from_meta(&m)));
         }
         // a dangling link: listed as itself
         let st = self.lower_stat(&child).or_else(|| self.squash.lstat(&child).ok().filter(|_| self.lower_visible(&child)))?;
