@@ -423,6 +423,21 @@ fn mkdir_and_existing_mkdir() {
     assert_eq!(f.ov.mkdir("/SubDir", 0o755).unwrap_err().kind(), ErrorKind::AlreadyExists);
 }
 
+#[test]
+fn nothing_is_created_under_a_file_or_a_missing_directory() {
+    let f = win("under-a-file");
+    // Left 4 Dead Survivors creates "left4dead2.exe\\platform\\config": the upper directories
+    // made for it turned its executable into a directory
+    for p in ["/SubDir/File.TXT/platform", "/SubDir/File.TXT/platform/config", "/missing/dir"] {
+        assert_eq!(f.ov.mkdir(p, 0o755).unwrap_err().kind(), ErrorKind::NotFound, "mkdir {p}");
+        let create = OpenMode { write: true, create: true, ..Default::default() };
+        assert_eq!(f.ov.open(p, create, 0o644).err().unwrap().kind(), ErrorKind::NotFound, "create {p}");
+        assert_eq!(f.ov.rename("/SubDir/File.TXT", p, false).unwrap_err().kind(), ErrorKind::NotFound, "rename {p}");
+    }
+    assert_eq!(f.ov.stat("/SubDir/File.TXT").unwrap().kind, FileType::File);
+    assert!(!f.upper.join("SubDir").exists() && !f.upper.join("missing").exists());
+}
+
 // ── deletion & whiteouts ────────────────────────────────────────────
 
 #[test]

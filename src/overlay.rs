@@ -495,6 +495,19 @@ impl Overlay {
 
     // ── copy-up ──────────────────────────────────────────────────────
 
+    /// A new entry's parent must be a directory of the merged view, as on a real file system:
+    /// the upper directories made for it would otherwise turn a lower file into a directory
+    /// (Left 4 Dead Survivors creates `left4dead2.exe\platform\config`: its executable
+    /// disappeared from the drive).
+    fn parent_is_dir(&self, p: &str) -> io::Result<()> {
+        let (parent, _) = parent_and_name(p);
+        if components(&parent).is_empty() || self.stat(&parent).is_ok_and(|a| a.is_dir()) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
     fn ensure_upper_parent(&self, p: &str) -> io::Result<PathBuf> {
         self.need_upper()?;
         let (parent, _) = parent_and_name(p);
@@ -618,6 +631,7 @@ impl Overlay {
 
     /// Creates (or truncates) a regular file in the upper layer.
     pub fn create(&self, p: &str, perm: u32) -> io::Result<File> {
+        self.parent_is_dir(p)?;
         let up = self.ensure_upper_parent(p)?;
         self.remove_whiteout(p);
         let mut o = OpenOptions::new();
@@ -638,6 +652,7 @@ impl Overlay {
         if self.exists(p) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        self.parent_is_dir(p)?;
         let up = self.upper_path(p).unwrap();
         let r = fs::create_dir_all(&up);
         self.upper_changed();
@@ -721,6 +736,7 @@ impl Overlay {
         self.need_upper()?;
         let (src, dst) = (normalize(src), normalize(dst));
         let sa = self.stat(&src)?;
+        self.parent_is_dir(&dst)?;
         let same_entry = if self.opts.case_insensitive {
             src.to_lowercase() == dst.to_lowercase()
         } else {
